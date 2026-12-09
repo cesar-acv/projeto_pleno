@@ -1,0 +1,11 @@
+# Estado local do Databricks CLI / bundle (host e dados do ambiente)
+.databricks/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Segredos nunca entram no repositório
+.env
+*.pem
