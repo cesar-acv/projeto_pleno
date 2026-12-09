@@ -63,8 +63,11 @@ spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOGO}.bronze.checkpoints")
 # MAGIC        porque ele parece um feriado. A regra pega buracos grandes e datas impossíveis.
 # MAGIC      - Ano já fechado: a série tem que começar no início de janeiro e terminar no fim de dezembro.
 # MAGIC   2. **Contagem do que veio:** o arquivo gravado tem o mesmo número de registros da resposta, e depois a Bronze tem o arquivo inteiro.
-# MAGIC - Cada extração grava um arquivo novo com o horário no nome. O arquivo antigo não é sobrescrito,
-# MAGIC   porque o Auto Loader não relê arquivo que já processou.
+# MAGIC - **Só grava arquivo novo se a resposta mudou.** O pedido é sempre do ano inteiro, porque o SGS pode revisar valores antigos
+# MAGIC   e o volume é pequeno (centenas de linhas). A resposta é comparada com o último arquivo do mesmo ano:
+# MAGIC   - igual: nada é gravado, e a Bronze recebe 0 linhas;
+# MAGIC   - diferente (dia novo publicado ou valor revisado): grava um arquivo novo com o horário no nome.
+# MAGIC   O arquivo antigo nunca é sobrescrito, porque o Auto Loader não relê arquivo que já processou.
 # MAGIC - 429 (limite) e 5xx (erro do servidor) tentam de novo com espera crescente. 4xx é erro nosso e para o notebook.
 
 # COMMAND ----------
@@ -141,17 +144,26 @@ if EXTRAIR:
     conferir_completude(registros)
 
     os.makedirs(PASTA_ANO, exist_ok=True)
-    carimbo = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    arquivo_novo = f"{PASTA_ANO}/sgs_{SERIE}_{ANO}_{carimbo}.json"
-    with open(arquivo_novo, "w", encoding="utf-8") as f:
-        json.dump(registros, f, ensure_ascii=False)
+    anteriores = sorted(n for n in os.listdir(PASTA_ANO) if n.endswith(".json"))
+    ultimo = None
+    if anteriores:
+        with open(f"{PASTA_ANO}/{anteriores[-1]}", encoding="utf-8") as f:
+            ultimo = json.load(f)
 
-    # Conferência landing x API: o arquivo gravado tem exatamente o que a API mandou
-    with open(arquivo_novo, encoding="utf-8") as f:
-        no_arquivo = len(json.load(f))
-    assert no_arquivo == len(registros), f"API={len(registros)} arquivo={no_arquivo}"
-    print(f"Conferência landing x API: API={len(registros)} | arquivo={no_arquivo} -> OK")
-    print(f"Arquivo: {arquivo_novo}")
+    if registros == ultimo:
+        print(f"Resposta igual ao último arquivo ({anteriores[-1]}): nada novo gravado na landing")
+    else:
+        carimbo = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        arquivo_novo = f"{PASTA_ANO}/sgs_{SERIE}_{ANO}_{carimbo}.json"
+        with open(arquivo_novo, "w", encoding="utf-8") as f:
+            json.dump(registros, f, ensure_ascii=False)
+
+        # Conferência landing x API: o arquivo gravado tem exatamente o que a API mandou
+        with open(arquivo_novo, encoding="utf-8") as f:
+            no_arquivo = len(json.load(f))
+        assert no_arquivo == len(registros), f"API={len(registros)} arquivo={no_arquivo}"
+        print(f"Conferência landing x API: API={len(registros)} | arquivo={no_arquivo} -> OK")
+        print(f"Arquivo novo: {arquivo_novo}")
 else:
     print("extrair=nao: nada baixado, só carrega o que já está na landing")
 
