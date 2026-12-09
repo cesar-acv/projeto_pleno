@@ -1,0 +1,162 @@
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # 01 · Bronze — ingestão parametrizada do SGS (Banco Central)
+# MAGIC
+# MAGIC Um notebook só para todas as séries. A série é a "fatia" da API e vira o parâmetro:
+# MAGIC a pasta da landing, o checkpoint e o nome da tabela saem dela, ninguém escolhe à mão.
+# MAGIC
+# MAGIC | Parâmetro | O que é | Valores |
+# MAGIC |---|---|---|
+# MAGIC | `serie` | Código da série no SGS | `1` = dólar comercial (venda), `432` = meta Selic, `433` = IPCA mensal |
+# MAGIC | `ano` | Ano a extrair da API (01/01 a 31/12) | ex.: `2025` |
+# MAGIC | `extrair` | `sim` baixa da API para a landing antes de carregar; `nao` só carrega o que já está na landing | `sim` / `nao` |
+# MAGIC
+# MAGIC Fluxo: **API → landing** (arquivo JSON cru, conferido) **→ Bronze** (Auto Loader, dado do jeito que chegou + colunas de controle).
+
+# COMMAND ----------
+
+dbutils.widgets.dropdown("serie", "1", ["1", "432", "433"], "Código da série SGS")
+dbutils.widgets.text("ano", "2025", "Ano")
+dbutils.widgets.dropdown("extrair", "sim", ["sim", "nao"], "Baixar da API?")
+
+SERIE = dbutils.widgets.get("serie")
+ANO = int(dbutils.widgets.get("ano"))
+EXTRAIR = dbutils.widgets.get("extrair") == "sim"
+
+CATALOGO = "sgs_bcb"
+LANDING = f"/Volumes/{CATALOGO}/bronze/landing/serie={SERIE}"
+PASTA_ANO = f"{LANDING}/ano={ANO}"
+CHECKPOINT = f"/Volumes/{CATALOGO}/bronze/checkpoints/sgs_{SERIE}_raw"
+TABELA = f"{CATALOGO}.bronze.sgs_{SERIE}_raw"
+
+print(f"serie={SERIE} ano={ANO} extrair={EXTRAIR}")
+print(f"landing={PASTA_ANO}\ntabela={TABELA}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 1. Garantir a estrutura
+# MAGIC Tudo que o notebook usa é criado se ainda não existir: catálogo, schemas e volumes.
+
+# COMMAND ----------
+
+spark.sql(f"CREATE CATALOG IF NOT EXISTS {CATALOGO}")
+for schema in ("bronze", "silver", "gold"):
+    spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOGO}.{schema}")
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOGO}.bronze.landing")
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOGO}.bronze.checkpoints")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 2. Extração: API → landing
+# MAGIC - Endpoint: `https://api.bcb.gov.br/dados/serie/bcdata.sgs.{serie}/dados?formato=json&dataInicial=..&dataFinal=..`
+# MAGIC - Sem chave. Para séries diárias o SGS aceita no máximo 10 anos por pedido: um ano por chamada fica bem dentro do limite.
+# MAGIC - Resposta: lista JSON `[{"data": "dd/MM/yyyy", "valor": "texto"}]`. A API não informa um total,
+# MAGIC   então a conferência é **a contagem do que veio** contra o que foi gravado no arquivo e depois na Bronze.
+# MAGIC - Cada extração grava um arquivo novo com o horário no nome. O arquivo antigo não é sobrescrito,
+# MAGIC   porque o Auto Loader não relê arquivo que já processou.
+# MAGIC - 429 (limite) e 5xx (erro do servidor) tentam de novo com espera crescente. 4xx é erro nosso e para o notebook.
+
+# COMMAND ----------
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+
+import requests
+
+URL = f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{SERIE}/dados"
+PARAMS = {"formato": "json", "dataInicial": f"01/01/{ANO}", "dataFinal": f"31/12/{ANO}"}
+
+
+def baixar(tentativas: int = 5) -> list:
+    for tentativa in range(1, tentativas + 1):
+        resp = requests.get(URL, params=PARAMS, timeout=60, headers={"Accept": "application/json"})
+        if resp.status_code == 200:
+            return resp.json()
+        if resp.status_code == 429 or resp.status_code >= 500:
+            espera = 2 ** tentativa
+            print(f"HTTP {resp.status_code}, tentativa {tentativa}/{tentativas}, esperando {espera}s")
+            time.sleep(espera)
+            continue
+        resp.raise_for_status()
+    raise RuntimeError(f"API não respondeu 200 depois de {tentativas} tentativas")
+
+
+arquivo_novo = None
+if EXTRAIR:
+    registros = baixar()
+    if not registros:
+        raise ValueError(f"A API devolveu 0 registros para a série {SERIE} em {ANO}")
+
+    os.makedirs(PASTA_ANO, exist_ok=True)
+    carimbo = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    arquivo_novo = f"{PASTA_ANO}/sgs_{SERIE}_{ANO}_{carimbo}.json"
+    with open(arquivo_novo, "w", encoding="utf-8") as f:
+        json.dump(registros, f, ensure_ascii=False)
+
+    # Conferência landing x API: o arquivo gravado tem exatamente o que a API mandou
+    with open(arquivo_novo, encoding="utf-8") as f:
+        no_arquivo = len(json.load(f))
+    assert no_arquivo == len(registros), f"API={len(registros)} arquivo={no_arquivo}"
+    print(f"Conferência landing x API: API={len(registros)} | arquivo={no_arquivo} -> OK")
+    print(f"Arquivo: {arquivo_novo}")
+else:
+    print("extrair=nao: nada baixado, só carrega o que já está na landing")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 3. Landing → Bronze com Auto Loader
+# MAGIC - O checkpoint guarda quais arquivos já foram lidos: rodar de novo sem arquivo novo carrega **0 linhas**.
+# MAGIC - `multiLine`: o arquivo é uma lista JSON. Cada item da lista vira uma linha.
+# MAGIC - Na Bronze nada é tipado nem corrigido: `data` e `valor` continuam texto, como vieram.
+# MAGIC - A pasta `ano=AAAA` vira a coluna `ano` (partição chave=valor).
+# MAGIC - Colunas de controle: `ingerido_em` (quando entrou) e `arquivo_origem` (de qual arquivo veio).
+
+# COMMAND ----------
+
+from pyspark.sql import functions as F
+
+antes = spark.table(TABELA).count() if spark.catalog.tableExists(TABELA) else 0
+
+fluxo = (
+    spark.readStream.format("cloudFiles")
+    .option("cloudFiles.format", "json")
+    .option("multiLine", "true")
+    .option("cloudFiles.schemaLocation", f"{CHECKPOINT}/schema")
+    .option("cloudFiles.schemaHints", "data STRING, valor STRING")
+    .option("cloudFiles.partitionColumns", "ano")
+    .load(LANDING)
+    .withColumn("ingerido_em", F.current_timestamp())
+    .withColumn("arquivo_origem", F.col("_metadata.file_path"))
+)
+
+consulta = (
+    fluxo.writeStream
+    .option("checkpointLocation", CHECKPOINT)
+    .trigger(availableNow=True)
+    .toTable(TABELA)
+)
+consulta.awaitTermination()
+
+depois = spark.table(TABELA).count()
+print(f"Linhas novas na Bronze nesta execução: {depois - antes} (antes={antes}, depois={depois})")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 4. Conferência Bronze x landing
+# MAGIC O arquivo baixado agora tem que estar inteiro na Bronze.
+
+# COMMAND ----------
+
+if arquivo_novo:
+    nome = os.path.basename(arquivo_novo)
+    na_bronze = spark.table(TABELA).filter(F.col("arquivo_origem").endswith(nome)).count()
+    assert na_bronze == len(registros), f"arquivo={len(registros)} bronze={na_bronze}"
+    print(f"Conferência Bronze x landing: arquivo={len(registros)} | bronze={na_bronze} -> OK")
+
+print(f"Total na tabela {TABELA}: {spark.table(TABELA).count()} linhas")
