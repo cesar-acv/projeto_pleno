@@ -28,7 +28,7 @@ API SGS ──► landing (volume)                 ──► Bronze             
 
 | Camada | Notebook | O que faz |
 |---|---|---|
-| landing + Bronze | `notebooks/01_bronze_ingestao.py` | **Um notebook para todas as séries**, parametrizado por `serie`, `ano` e `extrair`. Baixa da API, confere o arquivo contra a resposta e carrega com **Auto Loader** (checkpoint por série). Nada é tipado: `data` e `valor` continuam texto. Colunas de controle: `ingerido_em` e `arquivo_origem`. |
+| landing + Bronze | `notebooks/01_bronze_ingestao.py` | **Um notebook para todas as séries**, parametrizado por `serie`, `ano` e `extrair`. Baixa da API, confere a **completude pelo calendário** da série, grava na landing **só se a resposta mudou** e carrega com **Auto Loader** (checkpoint por série). Nada é tipado: `data` e `valor` continuam texto. Colunas de controle: `ingerido_em` e `arquivo_origem`. |
 | Silver | `notebooks/02_silver.py` | Tipa, aplica escopo e data quality, junta as três séries numa tabela só com schema explícito e `COMMENT` em todas as colunas, e grava por **MERGE**. |
 | Gold | `notebooks/03_gold.sql` | Duas tabelas em SQL, cada uma respondendo uma parte da pergunta, com `CREATE OR REPLACE`, comentários e **conferência da soma contra a Silver** (`assert_true`). |
 
@@ -44,9 +44,16 @@ Cada notebook cria o que usa (`IF NOT EXISTS`) antes de começar.
   Sem dado novo, rodar de novo mexe em **0 linhas**.
 - **Escopo:** cada pedido à API é de 01/01 a 31/12 de um ano. Entram na Silver só as datas do mesmo ano da pasta `ano=` de onde o arquivo veio.
   Em 2025: **0 linhas** fora do escopo.
-- **Extrações repetidas:** cada execução com `extrair=sim` grava um arquivo novo, com o horário no nome, em vez de sobrescrever,
-  porque o Auto Loader não relê arquivo já processado. A Bronze guarda todas as extrações, como dado cru.
-  A Silver fica só com a mais nova de cada chave (regra 2).
+- **Por que pedir o ano inteiro a cada execução:** o SGS pode revisar valores antigos, e o volume é pequeno (centenas de linhas por série).
+  Para a Bronze não crescer à toa, a resposta é comparada com o último arquivo do mesmo ano:
+  - se for igual, nada é gravado e a Bronze recebe 0 linhas;
+  - se for diferente (dia novo publicado ou valor revisado), grava um arquivo novo com o horário no nome.
+
+  Arquivo antigo nunca é sobrescrito, porque o Auto Loader não relê arquivo já processado.
+  A Silver fica só com a extração mais nova de cada chave (regra 2).
+- **Linhagem quando nada mudou:** a condição do MERGE exige versão mais nova **e** valor diferente.
+  Quando chega uma reextração com o mesmo valor, a linha da Silver não é tocada e `arquivo_origem` continua apontando
+  para o arquivo que trouxe aquele valor pela primeira vez. A decisão foi de propósito: a Silver só muda quando o dado muda.
 - **Tipos:** `data` vem como texto `dd/MM/yyyy` e vira `DATE`. `valor` vem como texto e vira `DECIMAL(18,6)`.
   As conversões usam `try_`: o que não converte vira nulo e é contado pela regra 1, em vez de derrubar o notebook.
 
@@ -56,10 +63,12 @@ As regras saíram de olhar o dado de 2025 antes de escrevê-las.
 Valores observados: dólar de 5,27 a 6,21; Selic de 12,25 a 15,00; IPCA de **−0,11** a 1,31.
 **O IPCA negativo é dado bom (deflação)**, por isso a faixa do IPCA começa abaixo de zero.
 
+Os números abaixo e os das próximas seções são **de 09/12/2026**, dados de 2025. Eles mudam conforme o Job roda.
+
 | # | Regra | Decisão para quem viola | Linhas que violam (2025) |
 |---|---|---|---|
 | 1 | `data` e `valor` obrigatórios e conversíveis | saem da Silver | 0 |
-| 2 | chave (`codigo_serie`, `data`) sem repetição | fica só a versão mais nova (`ingerido_em`) | as repetições das reextrações: 756 (dólar), 1.095 (Selic) e 36 (IPCA), com 4 extrações por série |
+| 2 | chave (`codigo_serie`, `data`) sem repetição | fica só a versão mais nova (`ingerido_em`) | 756 (dólar), 1.095 (Selic) e 36 (IPCA): a Bronze tem 4 extrações iguais de cada série, de execuções feitas antes da regra "só grava se a resposta mudou" |
 | 3 | `data` não pode estar no futuro | **o Job falha** | 0 |
 | 4 | `valor` dentro da faixa plausível (dólar 1–20; Selic 0–100; IPCA −5 a 5) | fica com a marca `dq_valor_fora_faixa`, e a Gold não usa | 0 |
 
@@ -69,18 +78,23 @@ O notebook mostra uma tabela com a contagem de cada regra a cada execução.
 
 | Onde | O que confere | Resultado em 2025 |
 |---|---|---|
-| landing × API | o arquivo gravado tem o mesmo número de registros que a API devolveu | dólar 252 · Selic 365 · IPCA 12 |
+| landing × API: completude | pelo calendário da série. Selic: nenhum dia faltando. IPCA: 12 meses, sempre no dia 1. Dólar: nenhuma data em fim de semana e nenhum buraco maior que 5 dias. Ano fechado: de janeiro a dezembro. Se falhar, o Job para. | dólar 252 · Selic 365 · IPCA 12 → ok |
+| landing × API: contagem | o arquivo gravado tem o mesmo número de registros que a API devolveu | ok |
 | Bronze × landing | o arquivo novo está inteiro na Bronze | ok |
+| Sem mudança na API | uma resposta igual à última não gera arquivo, e a Bronze recebe 0 linhas | 2 execuções seguidas: Bronze parada em 4 arquivos por série |
 | Silver × Bronze | linhas na Silver = chaves válidas da Bronze | 252 · 365 · 12 |
 | Gold × Silver | `SUM(qtd_observacoes)` de cada Gold = linhas válidas da Silver | 629 = 629 |
-| Idempotência | o segundo MERGE de cada série mexe em 0 linhas | 1ª carga: 252 / 365 / 12 inseridas → execução seguinte: **0 / 0 / 0** |
+| Idempotência | o segundo MERGE de cada série mexe em 0 linhas | 1ª carga: 252 / 365 / 12 inseridas → as 3 execuções seguintes: **0 / 0 / 0** |
+
+**Limitação conhecida:** no dólar (dias úteis), sem um calendário de feriados, um único dia útil faltando não é detectado,
+porque parece um feriado. A conferência pega buracos grandes e datas impossíveis.
 
 ## Resultado (Gold, 2025)
 
 | Série | Início do ano | Fim do ano | Variação no ano |
 |---|---|---|---|
 | Dólar comercial (venda) | R$ 6,2086 | R$ 5,5024 | **−11,37%** |
-| Meta Selic | 12,25% a.a. | 15,00% a.a. | **+22,45%** |
+| Meta Selic | 12,25% a.a. | 15,00% a.a. | **+2,75 p.p.** (taxa: a variação vai em pontos percentuais) |
 | IPCA | 0,16% (jan) | 0,33% (dez) | **4,26% acumulado** |
 
 `sgs_bcb.gold.indicadores_mensal` traz média, mínimo, máximo e valor de fim de mês de cada série (36 linhas = 3 séries × 12 meses).

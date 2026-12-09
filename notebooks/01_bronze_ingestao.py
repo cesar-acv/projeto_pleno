@@ -52,10 +52,22 @@ spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOGO}.bronze.checkpoints")
 # MAGIC ## 2. Extração: API → landing
 # MAGIC - Endpoint: `https://api.bcb.gov.br/dados/serie/bcdata.sgs.{serie}/dados?formato=json&dataInicial=..&dataFinal=..`
 # MAGIC - Sem chave. Para séries diárias o SGS aceita no máximo 10 anos por pedido: um ano por chamada fica bem dentro do limite.
-# MAGIC - Resposta: lista JSON `[{"data": "dd/MM/yyyy", "valor": "texto"}]`. A API não informa um total,
-# MAGIC   então a conferência é **a contagem do que veio** contra o que foi gravado no arquivo e depois na Bronze.
-# MAGIC - Cada extração grava um arquivo novo com o horário no nome. O arquivo antigo não é sobrescrito,
-# MAGIC   porque o Auto Loader não relê arquivo que já processou.
+# MAGIC - Resposta: lista JSON `[{"data": "dd/MM/yyyy", "valor": "texto"}]`. A API não informa um total.
+# MAGIC   Por isso a conferência contra a API tem duas partes:
+# MAGIC   1. **Completude pelo calendário:** cada série tem uma frequência conhecida, então dá para saber se faltou data.
+# MAGIC      - Selic (diária): nenhum dia pode faltar entre a primeira e a última data.
+# MAGIC      - IPCA (mensal): um registro por mês, sempre no dia 1, sem pular mês.
+# MAGIC      - Dólar (dias úteis): nenhuma data em fim de semana e nenhum buraco maior que 5 dias
+# MAGIC        (o maior intervalo normal é o Carnaval: sexta → quarta).
+# MAGIC        **Limitação:** sem um calendário de feriados, um único dia útil faltando não é detectado,
+# MAGIC        porque ele parece um feriado. A regra pega buracos grandes e datas impossíveis.
+# MAGIC      - Ano já fechado: a série tem que começar no início de janeiro e terminar no fim de dezembro.
+# MAGIC   2. **Contagem do que veio:** o arquivo gravado tem o mesmo número de registros da resposta, e depois a Bronze tem o arquivo inteiro.
+# MAGIC - **Só grava arquivo novo se a resposta mudou.** O pedido é sempre do ano inteiro, porque o SGS pode revisar valores antigos
+# MAGIC   e o volume é pequeno (centenas de linhas). A resposta é comparada com o último arquivo do mesmo ano:
+# MAGIC   - igual: nada é gravado, e a Bronze recebe 0 linhas;
+# MAGIC   - diferente (dia novo publicado ou valor revisado): grava um arquivo novo com o horário no nome.
+# MAGIC   O arquivo antigo nunca é sobrescrito, porque o Auto Loader não relê arquivo que já processou.
 # MAGIC - 429 (limite) e 5xx (erro do servidor) tentam de novo com espera crescente. 4xx é erro nosso e para o notebook.
 
 # COMMAND ----------
@@ -85,24 +97,73 @@ def baixar(tentativas: int = 5) -> list:
     raise RuntimeError(f"API não respondeu 200 depois de {tentativas} tentativas")
 
 
+# Frequência de cada série: base da conferência de completude
+FREQUENCIA = {"1": "dias_uteis", "432": "diaria", "433": "mensal"}
+
+
+def conferir_completude(registros: list) -> None:
+    datas = sorted(datetime.strptime(r["data"], "%d/%m/%Y").date() for r in registros)
+    freq = FREQUENCIA[SERIE]
+    ano_fechado = ANO < datetime.now(timezone.utc).year
+    problemas = []
+
+    if freq == "diaria":
+        buracos = [(a, b) for a, b in zip(datas, datas[1:]) if (b - a).days != 1]
+        if buracos:
+            problemas.append(f"{len(buracos)} buraco(s) entre dias, ex.: {buracos[0]}")
+        if ano_fechado and (datas[0].strftime("%m-%d") != "01-01" or datas[-1].strftime("%m-%d") != "12-31"):
+            problemas.append(f"ano fechado deveria ir de 01/01 a 31/12, veio {datas[0]} a {datas[-1]}")
+    elif freq == "mensal":
+        if any(d.day != 1 for d in datas):
+            problemas.append("existe data mensal fora do dia 1")
+        meses = [d.month for d in datas]
+        if meses != list(range(meses[0], meses[0] + len(meses))):
+            problemas.append(f"meses pulados: {meses}")
+        if ano_fechado and len(datas) != 12:
+            problemas.append(f"ano fechado deveria ter 12 meses, veio {len(datas)}")
+    else:  # dias úteis
+        fds = [d for d in datas if d.weekday() >= 5]
+        if fds:
+            problemas.append(f"{len(fds)} data(s) em fim de semana, ex.: {fds[0]}")
+        buracos = [(a, b) for a, b in zip(datas, datas[1:]) if (b - a).days > 5]
+        if buracos:
+            problemas.append(f"{len(buracos)} intervalo(s) maior(es) que 5 dias, ex.: {buracos[0]}")
+        if ano_fechado and (datas[0].day > 7 or datas[0].month != 1 or datas[-1] < datas[-1].replace(month=12, day=24)):
+            problemas.append(f"ano fechado deveria cobrir o começo de janeiro e o fim de dezembro, veio {datas[0]} a {datas[-1]}")
+
+    if problemas:
+        raise ValueError(f"Completude da série {SERIE} em {ANO} falhou: " + " | ".join(problemas))
+    print(f"Conferência de completude ({freq}): {len(datas)} registros de {datas[0]} a {datas[-1]} -> OK")
+
+
 arquivo_novo = None
 if EXTRAIR:
     registros = baixar()
     if not registros:
         raise ValueError(f"A API devolveu 0 registros para a série {SERIE} em {ANO}")
+    conferir_completude(registros)
 
     os.makedirs(PASTA_ANO, exist_ok=True)
-    carimbo = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    arquivo_novo = f"{PASTA_ANO}/sgs_{SERIE}_{ANO}_{carimbo}.json"
-    with open(arquivo_novo, "w", encoding="utf-8") as f:
-        json.dump(registros, f, ensure_ascii=False)
+    anteriores = sorted(n for n in os.listdir(PASTA_ANO) if n.endswith(".json"))
+    ultimo = None
+    if anteriores:
+        with open(f"{PASTA_ANO}/{anteriores[-1]}", encoding="utf-8") as f:
+            ultimo = json.load(f)
 
-    # Conferência landing x API: o arquivo gravado tem exatamente o que a API mandou
-    with open(arquivo_novo, encoding="utf-8") as f:
-        no_arquivo = len(json.load(f))
-    assert no_arquivo == len(registros), f"API={len(registros)} arquivo={no_arquivo}"
-    print(f"Conferência landing x API: API={len(registros)} | arquivo={no_arquivo} -> OK")
-    print(f"Arquivo: {arquivo_novo}")
+    if registros == ultimo:
+        print(f"Resposta igual ao último arquivo ({anteriores[-1]}): nada novo gravado na landing")
+    else:
+        carimbo = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        arquivo_novo = f"{PASTA_ANO}/sgs_{SERIE}_{ANO}_{carimbo}.json"
+        with open(arquivo_novo, "w", encoding="utf-8") as f:
+            json.dump(registros, f, ensure_ascii=False)
+
+        # Conferência landing x API: o arquivo gravado tem exatamente o que a API mandou
+        with open(arquivo_novo, encoding="utf-8") as f:
+            no_arquivo = len(json.load(f))
+        assert no_arquivo == len(registros), f"API={len(registros)} arquivo={no_arquivo}"
+        print(f"Conferência landing x API: API={len(registros)} | arquivo={no_arquivo} -> OK")
+        print(f"Arquivo novo: {arquivo_novo}")
 else:
     print("extrair=nao: nada baixado, só carrega o que já está na landing")
 

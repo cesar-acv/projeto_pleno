@@ -63,7 +63,9 @@ SELECT assert_true(
 -- MAGIC %md
 -- MAGIC ## 2. `resumo_anual`: quanto cada indicador variou no ano
 -- MAGIC Grão: uma linha por série e por ano.
--- MAGIC - Dólar e Selic: variação % entre o primeiro e o último valor do ano.
+-- MAGIC - Dólar: variação % entre o primeiro e o último valor do ano.
+-- MAGIC - Selic: a série já é uma taxa, então a variação vai em **pontos percentuais** (fim − início).
+-- MAGIC   Dizer que a Selic "subiu 22%" confunde: ela foi de 12,25% para 15,00%, ou seja, +2,75 p.p.
 -- MAGIC - IPCA: a série já é variação mensal, então o que interessa é o **acumulado no ano**,
 -- MAGIC   que é composto (produto de `1 + taxa`), e não a soma das taxas.
 
@@ -81,8 +83,10 @@ SELECT
   min_by(valor, data)          AS valor_inicio_ano,
   max_by(valor, data)          AS valor_fim_ano,
   ROUND(AVG(valor), 4)         AS valor_medio,
-  CASE WHEN codigo_serie <> 433
+  CASE WHEN codigo_serie = 1
        THEN ROUND((max_by(valor, data) / min_by(valor, data) - 1) * 100, 2) END AS variacao_pct,
+  CASE WHEN codigo_serie = 432
+       THEN ROUND(max_by(valor, data) - min_by(valor, data), 2) END AS variacao_pp,
   CASE WHEN codigo_serie = 433
        THEN ROUND((EXP(SUM(LN(1 + valor / 100))) - 1) * 100, 2) END AS ipca_acumulado_pct
 FROM sgs_bcb.silver.indicadores
@@ -99,7 +103,8 @@ ALTER TABLE sgs_bcb.gold.resumo_anual ALTER COLUMN qtd_observacoes    COMMENT 'Q
 ALTER TABLE sgs_bcb.gold.resumo_anual ALTER COLUMN valor_inicio_ano   COMMENT 'Valor da primeira data do ano.';
 ALTER TABLE sgs_bcb.gold.resumo_anual ALTER COLUMN valor_fim_ano      COMMENT 'Valor da última data do ano.';
 ALTER TABLE sgs_bcb.gold.resumo_anual ALTER COLUMN valor_medio        COMMENT 'Média dos valores do ano.';
-ALTER TABLE sgs_bcb.gold.resumo_anual ALTER COLUMN variacao_pct       COMMENT 'Dólar e Selic: (fim / início - 1) x 100. Nulo para o IPCA.';
+ALTER TABLE sgs_bcb.gold.resumo_anual ALTER COLUMN variacao_pct       COMMENT 'Só dólar: (fim / início - 1) x 100, em %. Nulo para as outras séries.';
+ALTER TABLE sgs_bcb.gold.resumo_anual ALTER COLUMN variacao_pp        COMMENT 'Só Selic: fim - início, em pontos percentuais. Nulo para as outras séries.';
 ALTER TABLE sgs_bcb.gold.resumo_anual ALTER COLUMN ipca_acumulado_pct COMMENT 'Só IPCA: inflação acumulada no ano, composta mês a mês, em %. Nulo para as outras séries.';
 
 -- COMMAND ----------
