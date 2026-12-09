@@ -114,6 +114,24 @@ bronze_ipca ──────────────────────�
 - As Silver rodam uma de cada vez porque fazem MERGE na mesma tabela.
 - Agendamento diário às 08h (America/Sao_Paulo). No target `dev`, o bundle deixa o agendamento pausado.
 
+## Evidências e mapa dos requisitos
+
+As saídas reais do workspace estão em [`docs/VALIDACAO.md`](docs/VALIDACAO.md). O arquivo é gerado por
+`scripts/gerar_validacao.py`, que só lê o Databricks (Jobs API e SQL warehouse). Os prints da interface ficam em `docs/images/`.
+
+| # | Requisito | Onde está | Evidência |
+|---|---|---|---|
+| 1 | Catálogo com bronze, silver, gold e volume landing | `01_bronze_ingestao.py`, seção 1 | VALIDACAO §2: tabelas e volumes |
+| 2 | Landing em pastas, conferida contra a API | `01_bronze_ingestao.py`, seção 2 (completude + contagem) | VALIDACAO §2: linhas por arquivo |
+| 3 | Bronze parametrizada; landing e tabela saem do parâmetro | `01_bronze_ingestao.py` (widget `serie`) + 3 tasks no `databricks.yml` | VALIDACAO §1: parâmetro de cada task |
+| 4 | Silver com contrato e MERGE com versão; o 2º MERGE mexe em 0 linhas | `02_silver.py`, seções 1 e 4 | VALIDACAO §3 (schema e comentários) e §4 (`DESCRIBE HISTORY`) + `images/silver_describe_history.png` |
+| 5 | Data quality com contagem e decisão | `02_silver.py`, seção 3 | VALIDACAO §3: contagem por regra |
+| 6 | Gold com CREATE OR REPLACE, COMMENT e soma contra a Silver | `03_gold.sql` | VALIDACAO §5: 629 = 629 |
+| 7 | Repositório pelo Git folder, commits ao longo do trabalho | Git folder `projeto_pleno` no workspace, branch `main` | histórico de commits e PR #1 |
+| 8 | Job no bundle, com parâmetros, depends_on, deploy e run verde | `databricks.yml` | VALIDACAO §1: as 7 tasks com SUCCESS + `images/job_run.png` |
+| 9 | README com API, pergunta, camadas e decisões | este arquivo | — |
+| 10 | Nenhuma chave no repositório | a API não usa chave; `.databricks/` no `.gitignore` | — |
+
 ## Como rodar
 
 Pré-requisitos: uma conta no Databricks Free Edition, o [Databricks CLI](https://docs.databricks.com/dev-tools/cli/install.html) e o Git.
@@ -142,6 +160,11 @@ notebooks/
   01_bronze_ingestao.py      # API -> landing -> Bronze (parametrizado por série)
   02_silver.py               # Bronze -> Silver (contrato, DQ, MERGE)
   03_gold.sql                # Silver -> Gold (KPIs em SQL + conferências)
+scripts/
+  gerar_validacao.py         # gera docs/VALIDACAO.md lendo o workspace (só leitura)
+docs/
+  VALIDACAO.md               # evidências reais: run do Job, MERGE, DQ, Gold
+  images/                    # prints da interface (run do Job e DESCRIBE HISTORY)
 ```
 
 A API não usa chave. Não há segredo em nenhum arquivo do repositório, e `.databricks/` (estado local do CLI) está no `.gitignore`.
